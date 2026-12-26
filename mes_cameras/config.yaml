@@ -1,0 +1,15 @@
+name: Mes caméras
+version: "1.0.0"
+slug: mes_cameras
+description: Toutes les caméras (Tapo, Ring, V380 Pro, 360Eyes Pro, blurams, UBox) sur un seul écran
+arch: [aarch64, amd64]
+init: false
+startup: application
+boot: auto
+host_network: true
+homeassistant_api: true
+ingress: true
+ingress_port: 19840
+panel_icon: mdi:cctv
+panel_title: Mes caméras
+panel_admin: true
