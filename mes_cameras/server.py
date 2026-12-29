@@ -5,12 +5,14 @@ Les caméras déjà présentes dans Home Assistant (blurams, UBox...) passent pa
 un petit relais interne (127.0.0.1:19842) qui parle à l'API de Home Assistant.
 """
 import asyncio
+import ipaddress
 import json
 import os
 import re
 import secrets
 import signal
-from urllib.parse import quote
+import socket
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -25,13 +27,21 @@ TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 ALLOWED = set(os.environ.get("MC_ALLOWED", "172.30.32.2").split(","))
 PORT, ENGINE_PORT, RELAY_PORT = 19840, 19841, 19842
 ENGINE = f"http://127.0.0.1:{ENGINE_PORT}"
-RELAY = f"http://127.0.0.1:{RELAY_PORT}"
+# Le module partage le réseau de l'appareil (host_network) : sans clé, tout autre
+# programme local pourrait lire les caméras et leurs mots de passe. Clé neuve à chaque démarrage.
+KEY = secrets.token_urlsafe(24)
+ENGINE_AUTH = {"Authorization": aiohttp.encode_basic_auth("mc", KEY)}
+RELAY = f"http://127.0.0.1:{RELAY_PORT}/{KEY}"
 
 # Caméras souvent à batterie : jamais de lecture automatique, pour ne pas les vider.
 BATTERY = {"ring", "ubox"}
 PLATFORM_BRAND = {"ease_life": "blurams", "ubox_relay": "ubox", "ubox_camera": "ubox", "ring": "ring",
                   "tplink": "tapo", "tapo_control": "tapo"}
 ENTITY = re.compile(r"^camera\.[a-z0-9_]+$")
+# Fichiers vidéo HLS seulement : aucun « .. », sinon le relais donnerait accès à toute l'API de Home Assistant.
+HLS_PATH = re.compile(r"[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*)+")
+# Réseau interne de Home Assistant (Supervisor et modules).
+INTERNAL = ipaddress.ip_network("172.30.32.0/23")
 
 
 class UserError(Exception):
@@ -73,7 +83,7 @@ class Engine:
                 streams[cid + "_s"] = with_fallback(cid + "_s", c["sub"])
         # go2rtc modifie ce fichier lui-même et exige du YAML en blocs.
         lines = [
-            f'api: {{listen: "127.0.0.1:{ENGINE_PORT}"}}',
+            f'api: {{listen: "127.0.0.1:{ENGINE_PORT}", username: "mc", password: "{KEY}", local_auth: true}}',
             'rtsp: {listen: "127.0.0.1:19843"}',
             'webrtc: {listen: ""}',
             'exec: {allow_paths: [ffmpeg]}',
@@ -232,11 +242,14 @@ async def relay_hls(req):
         return web.Response(status=502, text=str(e))
     if not url.startswith("/api/hls/"):
         raise web.HTTPBadGateway()
-    raise web.HTTPFound("/p/" + url[len("/api/"):])
+    raise web.HTTPFound(f"/{KEY}/p/" + url[len("/api/"):])
 
 
 async def relay_pass(req):
-    async with HA.http.get(f"{CORE}/api/hls/{req.match_info['path']}", params=req.query, headers=HA.headers) as r:
+    path = req.match_info["path"]
+    if not HLS_PATH.fullmatch(path):
+        raise web.HTTPNotFound()
+    async with HA.http.get(f"{CORE}/api/hls/{path}", params=req.query, headers=HA.headers) as r:
         return web.Response(status=r.status, body=await r.read(), content_type=r.content_type)
 
 
@@ -272,6 +285,25 @@ async def port_open(ip, port):
         return True
     except (OSError, asyncio.TimeoutError):
         return False
+
+
+async def check_host(host):
+    """Refuse l'appareil lui-même et le réseau interne de Home Assistant : une caméra n'y est jamais."""
+    try:
+        found = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        raise UserError("Cette adresse est introuvable sur le réseau.")
+    for *_, addr in found:
+        ip = ipaddress.ip_address(addr[0].split("%")[0])
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast or (
+                ip.version == 4 and ip in INTERNAL):
+            raise UserError("Cette adresse n'est pas celle d'une caméra.")
+
+
+def hide_login(message):
+    """Retire « nom:motdepasse@ » des messages d'erreur."""
+    return re.sub(r"//[^/\s]*@", "//", message)
 
 
 def rtsp(ip, auth, path):
@@ -353,15 +385,23 @@ async def api_add(req):
         url = text(d, "url", 1000)
         if not re.match(r"^(rtsps?|rtmp|https?|onvif)://\S+$", url):
             raise UserError("L'adresse doit commencer par rtsp://, http:// ou onvif://")
+        try:
+            host = urlsplit(url).hostname
+        except ValueError:
+            host = None
+        if not host:
+            raise UserError("Adresse invalide.")
+        await check_host(host)
         ok, why = await ENGINE_.probe(url)
         if not ok:
-            raise UserError("Aucune vidéo à cette adresse. " + why[:150])
+            raise UserError("Aucune vidéo à cette adresse. " + hide_login(why)[:150])
         return web.json_response({"id": await add_cam(name, brand, url)})
     if brand not in ("tapo", "v380", "360eyes"):
         raise UserError("Marque inconnue.")
     ip = text(d, "ip")
     if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
         raise UserError("L'adresse IP doit ressembler à 192.168.1.50")
+    await check_host(ip)
     main, sub = await find_streams(brand, ip, text(d, "user"), text(d, "password"))
     return web.json_response({"id": await add_cam(name, brand, main, sub)})
 
@@ -498,9 +538,10 @@ async def main():
         web.get("/ws", ws_proxy), web.static("/s", WWW),
     ])
     relay = web.Application()
-    relay.add_routes([web.get("/hls/{eid}/index.m3u8", relay_hls), web.get("/p/hls/{path:.+}", relay_pass),
-                      web.get("/still/{eid}", relay_still)])
-    async with aiohttp.ClientSession() as engine_http, aiohttp.ClientSession() as ha_http:
+    relay.add_routes([web.get(f"/{KEY}/hls/{{eid}}/index.m3u8", relay_hls),
+                      web.get(f"/{KEY}/p/hls/{{path:.+}}", relay_pass),
+                      web.get(f"/{KEY}/still/{{eid}}", relay_still)])
+    async with aiohttp.ClientSession(headers=ENGINE_AUTH) as engine_http, aiohttp.ClientSession() as ha_http:
         ENGINE_.http, HA.http = engine_http, ha_http
         for a, host, port in ((app, "0.0.0.0", PORT), (relay, "127.0.0.1", RELAY_PORT)):
             runner = web.AppRunner(a, access_log=None)
